@@ -14,6 +14,7 @@ import Voies from "./pages/Voies.jsx";
 import Progression from "./pages/Progression.jsx";
 import Profil from "./pages/Profil.jsx";
 import Competences from "./pages/Competences.jsx";
+import AnalyseVideo from "./pages/AnalyseVideo.jsx";
 import Chat from "./pages/Chat.jsx";
 import Parametres from "./pages/Parametres.jsx";
 import Administration from "./pages/Administration.jsx";
@@ -23,7 +24,7 @@ import Logs from "./pages/Logs.jsx";
 import Statistiques from "./pages/Statistiques.jsx";
 import WallOfFame from "./pages/WallOfFame.jsx";
 
-import { THEME_OPTIONS, THEME_PREFERENCE_KEY, resolveThemePreference } from "./lib/theme.js";
+import { THEME_OPTIONS, THEME_PREFERENCE_KEY } from "./lib/theme.js";
 import { ROPE_NUMBERS, ROUTE_COLORS, STYLE_LABELS, TABS } from "./lib/ui-config.js";
 import {
   MAX_PARTICIPANTS,
@@ -59,6 +60,7 @@ import { normalizeAppData } from "./lib/normalize.js";
 import { APP_VERSION } from "./lib/version.js";
 import { EMPTY_APP_DATA, useAppBusinessState } from "./hooks/useAppBusinessState.js";
 import { useAppUiState } from "./hooks/useAppUiState.js";
+import { useAppliedTheme } from "./hooks/useAppliedTheme.js";
 import { useAuthState } from "./hooks/useAuthState.js";
 import { useAppBootstrap } from "./hooks/useAppBootstrap.js";
 import { useParticipantEditorState } from "./hooks/useParticipantEditorState.js";
@@ -164,31 +166,7 @@ function App() {
     return () => window.clearTimeout(timeoutId);
   }, [syncMessage]);
 
-  useEffect(() => {
-    const applyTheme = () => {
-      const resolvedTheme = resolveThemePreference(themePreference);
-      document.documentElement.dataset.theme = resolvedTheme;
-      document.documentElement.dataset.themePreference = themePreference;
-      localStorage.setItem(THEME_PREFERENCE_KEY, themePreference);
-    };
-
-    applyTheme();
-
-    if (themePreference !== "auto" || typeof window.matchMedia !== "function") {
-      return undefined;
-    }
-
-    const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
-    const onSystemThemeChange = () => applyTheme();
-
-    if (typeof mediaQuery.addEventListener === "function") {
-      mediaQuery.addEventListener("change", onSystemThemeChange);
-      return () => mediaQuery.removeEventListener("change", onSystemThemeChange);
-    }
-
-    mediaQuery.addListener(onSystemThemeChange);
-    return () => mediaQuery.removeListener(onSystemThemeChange);
-  }, [themePreference]);
+  useAppliedTheme(themePreference);
 
   const { reloadApiState } = useAppBootstrap({
     useApi: USE_API,
@@ -273,7 +251,6 @@ function App() {
   const modalAllEligibleParticipants = useMemo(() => {
     return sortParticipantsCurrentUserFirst(
       state.participants
-        .filter((participant) => Boolean(participant.cotisation))
         .filter((participant) => getParticipantSessionDays(state.sessions, participant.id).length > 0),
       authUser?.participantId
     );
@@ -298,7 +275,7 @@ function App() {
       state.sessions
         .filter((session) => session.date === newRealisation.selectedDay)
         .filter(isManagedSession)
-        .flatMap((session) => getSessionParticipantIds(session))
+        .flatMap((session) => getSessionAttendanceIds(session))
     );
 
     return modalAllEligibleParticipants.filter((participant) => participantIdsForSelectedDay.has(String(participant.id)));
@@ -403,13 +380,20 @@ function App() {
   }, [state.participants, authUser?.participantId]);
 
   const cprByParticipantId = useMemo(() => {
+    const realisationsByParticipant = new Map();
+    for (const realisation of state.realisations) {
+      const participantId = String(realisation.participantId);
+      if (!realisationsByParticipant.has(participantId)) realisationsByParticipant.set(participantId, []);
+      realisationsByParticipant.get(participantId).push(realisation);
+    }
+    const calculatedAt = Date.now();
     return Object.fromEntries(
       state.participants.map((participant) => [
         participant.id,
         calculateSimpleCpr(
-          state.realisations.filter((realisation) => String(realisation.participantId) === String(participant.id)),
+          realisationsByParticipant.get(String(participant.id)) || [],
           routesById,
-          Date.now(),
+          calculatedAt,
           participant.cprResetAt,
         ),
       ])
@@ -737,7 +721,7 @@ function App() {
       ? (requestedParticipantId || myParticipantId || "")
       : (myParticipantId || "");
     const requestedParticipant = participantsById[requestedParticipantId];
-    const latestRegisteredDay = requestedParticipant?.cotisation
+    const latestRegisteredDay = requestedParticipant
       ? getParticipantSessionDays(state.sessions, requestedParticipantId)[0] || ""
       : "";
     const defaultParticipantId = latestRegisteredDay ? requestedParticipantId : "";
@@ -775,20 +759,16 @@ function App() {
     onError: setSyncMessage,
   });
 
+  const realisationSubmitInFlight = React.useRef(false);
+
   async function addRealisation() {
-    if (realisationSaving) return;
+    if (realisationSubmitInFlight.current || realisationSaving) return;
     if (authUser?.role !== "admin" && (!myParticipantId || String(newRealisation.participantId) !== String(myParticipantId))) {
       setSyncMessage("Erreur : vous pouvez enregistrer uniquement vos propres réalisations.");
       return;
     }
     if (!newRealisation.participantId || !newRealisation.selectedDay || !newRealisation.voieId) {
       setSyncMessage("Erreur : sélectionnez un jour et une voie.");
-      return;
-    }
-
-    const participant = participantsById[newRealisation.participantId];
-    if (!participant?.cotisation) {
-      setSyncMessage("Erreur : votre cotisation doit être à jour pour enregistrer une réalisation.");
       return;
     }
 
@@ -807,6 +787,7 @@ function App() {
       participantId: String(newRealisation.participantId),
     };
 
+    realisationSubmitInFlight.current = true;
     setRealisationSaving(true);
     try {
       const savedRealisation = await persistRealisationToApi(realisation);
@@ -829,6 +810,7 @@ function App() {
     } catch (error) {
       setSyncMessage(`Erreur : ${String(error.message || error)}`);
     } finally {
+      realisationSubmitInFlight.current = false;
       setRealisationSaving(false);
     }
   }
@@ -1404,6 +1386,15 @@ async function handleThemePreferenceChange(nextTheme) {
         )}
 
         {tab === "competences" && <Competences accountId={authUser?.id} />}
+
+        {tab === "analyse_video" && (
+          <AnalyseVideo
+            myRealisations={myRealisations}
+            routesById={routesById}
+            onUpdate={updateRealisation}
+            onRefresh={() => reloadApiState({ isMounted: () => true })}
+          />
+        )}
 
         {tab === "chat" && (
           <Chat
